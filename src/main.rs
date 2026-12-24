@@ -16,6 +16,7 @@ mod openrails;
 mod physics;
 mod route;
 mod save;
+mod session_audio;
 mod settings;
 mod shape_parts;
 mod signals;
@@ -485,7 +486,7 @@ fn main() {
                 )
                     .chain(),
                 tag_session_entities,
-                graphics::setup_effects,
+                (session_audio::setup_sms_session, graphics::setup_effects).chain(),
             )
                 .chain(),
         )
