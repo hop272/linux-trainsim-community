@@ -1,0 +1,271 @@
+//! App state, player settings and settings saved on disk.
+
+use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use crate::drive::DriveMode;
+
+/// Marks an entity that belongs to the running driving session. All of these
+/// are removed when the player returns to the menu or restarts.
+#[derive(Component)]
+pub struct SessionEntity;
+
+#[derive(States, Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppState {
+    #[default]
+    Menu,
+    /// Route, terrain and scenery load in the background while the window
+    /// stays alive and shows progress.
+    Loading,
+    /// Build the world for the first frame and stream its first tiles one
+    /// at a time while the loading screen stays visible.
+    Preparing,
+    Playing,
+    /// One-frame state used to rebuild the running session (restart).
+    Restarting,
+}
+
+/// Fixed internal render detail. This is not a player setting: OpenRails has
+/// no quality preset menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Low,
+    Medium,
+    High,
+}
+
+impl Quality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Low => "Low",
+            Quality::Medium => "Medium",
+            Quality::High => "High",
+        }
+    }
+
+    /// 1 = SSAO + contact shadows + SSR, 2 = high quality SSAO + SSR.
+    pub fn ray_tracing_level(self) -> u8 {
+        match self {
+            Quality::Low => 0,
+            Quality::Medium => 1,
+            Quality::High => 2,
+        }
+    }
+}
+
+/// The one fixed render detail level the simulator uses.
+pub const FIXED_QUALITY: Quality = Quality::High;
+
+/// Player settings. Saved as RON under the user's config directory.
+#[derive(Resource, Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Master volume, 0.0 to 1.0.
+    pub master_volume: f32,
+    pub selected_route: usize,
+    pub selected_train: usize,
+    /// 0 is Explore Route (no activity). 1 and up pick an activity from the
+    /// selected route's activities list.
+    pub selected_activity: usize,
+    /// Folder that holds OpenRails / MSTS content to load.
+    pub openrails_folder: String,
+    /// Explore Route drive mode.
+    pub drive_mode: DriveMode,
+    /// Explore Route start point as a fraction (0.0 to 1.0) of the line.
+    pub explore_start: f32,
+    /// Explore Route direction: false is forward, true is reverse.
+    pub explore_reverse: bool,
+    /// Names of switches set to their branch. Empty means all switches are
+    /// normal.
+    pub branch_switches: Vec<String>,
+    /// Time of day in hours, 0.0 to 24.0. 12.0 is noon. Set from the route
+    /// activity, then advanced by the session clock.
+    pub time_of_day: f32,
+    /// Weather: clear, overcast with rain, fog, or snow. Set from the route
+    /// activity.
+    pub weather: Weather,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            master_volume: 0.8,
+            selected_route: 0,
+            selected_train: 0,
+            selected_activity: 0,
+            openrails_folder: String::new(),
+            drive_mode: DriveMode::Explore,
+            explore_start: 0.0,
+            explore_reverse: false,
+            branch_switches: Vec::new(),
+            time_of_day: 10.5,
+            weather: Weather::Clear,
+        }
+    }
+}
+
+impl Settings {
+    /// Folder that holds the settings file and the saved session.
+    pub fn config_dir() -> PathBuf {
+        if let Ok(dir) = std::env::var("LINUX_TRAINSIM_CONFIG_DIR") {
+            return PathBuf::from(dir);
+        }
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                PathBuf::from(home).join(".config")
+            });
+        base.join("linux-trainsim")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("settings.ron")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match ron::from_str::<Settings>(&text) {
+                Ok(mut settings) => {
+                    settings.sanitize();
+                    settings
+                }
+                Err(error) => {
+                    warn!("Ignoring invalid settings file {}: {error}", path.display());
+                    Settings::default()
+                }
+            },
+            Err(_) => Settings::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                warn!(
+                    "Could not create settings folder {}: {error}",
+                    parent.display()
+                );
+                return;
+            }
+        }
+        match ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()) {
+            Ok(text) => {
+                if let Err(error) = std::fs::write(&path, text) {
+                    warn!("Could not save settings to {}: {error}", path.display());
+                }
+            }
+            Err(error) => warn!("Could not encode settings: {error}"),
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.master_volume = if self.master_volume.is_finite() {
+            self.master_volume.clamp(0.0, 1.0)
+        } else {
+            0.8
+        };
+        self.explore_start = if self.explore_start.is_finite() {
+            self.explore_start.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.time_of_day = if self.time_of_day.is_finite() {
+            self.time_of_day.rem_euclid(24.0)
+        } else {
+            10.5
+        };
+    }
+}
+
+/// Weather states for the driving environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Weather {
+    Clear,
+    Rain,
+    Fog,
+    Snow,
+}
+
+impl Default for Weather {
+    fn default() -> Self {
+        Weather::Clear
+    }
+}
+
+impl Weather {
+    pub fn label(self) -> &'static str {
+        match self {
+            Weather::Clear => "Clear",
+            Weather::Rain => "Overcast, rain",
+            Weather::Fog => "Fog",
+            Weather::Snow => "Snow",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Weather::Clear => "CLEAR",
+            Weather::Rain => "RAIN",
+            Weather::Fog => "FOG",
+            Weather::Snow => "SNOW",
+        }
+    }
+}
+
+/// Format a time of day in hours as `HH:MM`.
+pub fn format_time_of_day(hours: f32) -> String {
+    let total_minutes = (hours.rem_euclid(24.0) * 60.0).round() as u32 % (24 * 60);
+    format!("{:02}:{:02}", total_minutes / 60, total_minutes % 60)
+}
+
+/// True when the player is in a driving session and not in the pause menu.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paused(pub bool);
+
+pub fn gameplay_active(state: Res<State<AppState>>, paused: Res<Paused>) -> bool {
+    *state.get() == AppState::Playing && !paused.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_through_ron() {
+        let mut settings = Settings::default();
+        settings.selected_route = 1;
+        settings.master_volume = 0.4;
+        settings.weather = Weather::Snow;
+        let text =
+            ron::ser::to_string_pretty(&settings, ron::ser::PrettyConfig::default()).unwrap();
+        let back: Settings = ron::from_str(&text).unwrap();
+        assert_eq!(back.selected_route, 1);
+        assert!((back.master_volume - 0.4).abs() < 1e-6);
+        assert_eq!(back.weather, Weather::Snow);
+    }
+
+    #[test]
+    fn old_settings_files_load_with_defaults() {
+        let old = "(quality: Low, fsr: true, master_volume: 0.4, weather: Fog)";
+        let parsed: Settings = ron::from_str(old).unwrap();
+        assert!((parsed.master_volume - 0.4).abs() < 1e-6);
+        assert_eq!(parsed.weather, Weather::Fog);
+        assert!((parsed.explore_start).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sanitize_clamps_bad_values() {
+        let mut s = Settings::default();
+        s.master_volume = 9.0;
+        s.explore_start = -2.0;
+        s.time_of_day = f32::NAN;
+        s.sanitize();
+        assert_eq!(s.master_volume, 1.0);
+        assert_eq!(s.explore_start, 0.0);
+        assert!((s.time_of_day - 10.5).abs() < 1e-6);
+    }
+}

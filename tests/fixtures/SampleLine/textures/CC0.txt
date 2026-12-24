@@ -1,0 +1,4 @@
+CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/)
+To the extent possible under law, Struan Mountford has waived all copyright
+and related rights to the self-made test fixture textures in this folder:
+brick.ppm and foliage.ppm. These files exist only for the unit tests.
